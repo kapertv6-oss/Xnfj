@@ -1,351 +1,221 @@
-import random
-import json
-import os
 import asyncio
-from datetime import datetime, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    Application, CommandHandler, ContextTypes,
-    CallbackQueryHandler
+import random
+import string
+import os
+import subprocess
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    InputSticker,
+    FSInputFile
 )
 
-TOKEN = "8116678090:AAGs6ZYeoqnG8uFPolsemkvbofKFbHDW6XM"
-RATING_FILE = "rating.json"
+from PIL import Image
 
-# ---------- БЕЗОПАСНАЯ РАБОТА С ФАЙЛОМ ----------
-rating_lock = asyncio.Lock()
+TOKEN = ""
 
-def load_rating():
-    if not os.path.exists(RATING_FILE):
-        return {}
-    with open(RATING_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+# ⚠️ Должен точно совпадать с @username бота (без @)
+BOT_USERNAME = "elhakkastickerbot"
 
-async def save_rating_safe():
-    async with rating_lock:
-        with open(RATING_FILE, "w", encoding="utf-8") as f:
-            json.dump(rating, f, indent=4, ensure_ascii=False)
+bot = Bot(TOKEN)
+dp = Dispatcher()
 
-rating = load_rating()
+user_mode = {}
 
-def ensure_player(username):
-    if username not in rating:
-        rating[username] = {
-            "wins":0,
-            "losses":0,
-            "beer":0,
-            "last_pivo": None,
-            "last_bonus": None
-        }
 
-# ---------- ДУЭЛИ ----------
-duels = {}  # ключ: chat_id, значение: список дуэлей
+def random_pack_name():
+    rand = ''.join(random.choices(string.ascii_lowercase + string.digits, k=12))
+    return f"{rand}_by_{BOT_USERNAME.lower()}"
 
-def is_group(update: Update):
-    return update.effective_chat.type in ("group", "supergroup")
 
-# ---------- КОМАНДЫ ----------
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
-        "🍺 Пивная Дуэль — ИГРА 🍺\n\n"
-        "⚠️ Всё виртуально\n\n"
-        "📜 Команды:\n"
-        "/duel @username — вызвать на дуэль\n"
-        "/accept — принять дуэль\n"
-        "/drink — сделать ход\n"
-        "/pivo — выпить случайное количество пива (раз в 30 мин)\n"
-        "/status — посмотреть свою статистику\n"
-        "/rating — рейтинг игроков (топ-5)\n"
-        "/clear_rating @username — очистить рейтинг игрока\n"
-        "/remove_rating @username — удалить игрока из рейтинга\n\n"
-        "🎲 Правила:\n"
-        "• 1–5 литров за ход\n"
-        "• 35% шанс проиграть\n"
-        "• Побеждает тот, кто выпил больше\n"
-        "💡 Можно использовать кнопки для команд"
+@dp.message(Command("start"))
+async def cmd_start(message: Message):
+    await message.answer(
+        "👋 Привет! Я бот для создания стикер-паков.\n\n"
+        "📖 <b>Инструкция:</b>\n\n"
+        "1️⃣ Напиши /createpack\n"
+        "2️⃣ Выбери тип пака:\n"
+        "   • 📦 <b>Стикер Пак</b> — обычные стикеры\n"
+        "   • 😀 <b>Эмодзи Пак</b> — кастомные эмодзи\n\n"
+        "3️⃣ Отправь один из вариантов:\n"
+        "   • 🖼 <b>Фото</b> — станет статичным стикером\n"
+        "   • 🎞 <b>GIF / Анимация</b> — станет анимированным стикером\n"
+        "   • 🎭 <b>Существующий стикер</b> — скопируется в новый пак\n\n"
+        "4️⃣ Готово! Бот пришлёт ссылку на твой новый пак 🎉\n\n"
+        "▶️ Начать: /createpack",
+        parse_mode="HTML"
     )
-    await update.message.reply_text(text)
 
-# ---------- DUEL ----------
-async def duel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_group(update):
-        return
-    if not context.args:
-        await update.message.reply_text("❌ Укажи @username")
-        return
 
-    challenger = update.effective_user.username
-    if not challenger:
-        await update.message.reply_text("❌ У тебя нет username")
-        return
+@dp.message(Command("createpack"))
+async def create_pack(message: Message):
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📦 Стикер Пак", callback_data="sticker_pack"),
+                InlineKeyboardButton(text="😀 Эмодзи Пак", callback_data="emoji_pack")
+            ]
+        ]
+    )
+    await message.answer("Выберите тип пака:", reply_markup=kb)
 
-    opponent = context.args[0].replace("@", "")
-    chat_id = update.effective_chat.id
 
-    if opponent == challenger:
-        await update.message.reply_text("❌ Нельзя вызвать себя")
-        return
+@dp.callback_query(F.data.in_(["sticker_pack", "emoji_pack"]))
+async def select_pack(callback: CallbackQuery):
+    user_mode[callback.from_user.id] = callback.data
+    await callback.message.edit_text(
+        "Отправьте фото, GIF/анимацию или существующий стикер."
+    )
+    await callback.answer()
 
-    duels.setdefault(chat_id, [])
-    duel_data = {
-        "p1": challenger,
-        "p2": opponent,
-        "beer": {challenger:0, opponent:0},
-        "turn": opponent
-    }
-    duels[chat_id].append(duel_data)
-    duel_index = len(duels[chat_id])-1
 
-    keyboard = [
-        [InlineKeyboardButton("Принять дуэль ✅", callback_data=f"accept:{chat_id}:{duel_index}")],
-        [InlineKeyboardButton("❌ Отказаться", callback_data=f"decline:{chat_id}:{duel_index}")]
+async def photo_to_sticker(file_id: str) -> str:
+    tg_file = await bot.get_file(file_id)
+    source = f"source_{file_id[:8]}.jpg"
+    result = f"sticker_{file_id[:8]}.png"
+
+    await bot.download_file(tg_file.file_path, destination=source)
+
+    img = Image.open(source).convert("RGBA")
+    img.thumbnail((512, 512))
+
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    x = (512 - img.width) // 2
+    y = (512 - img.height) // 2
+    canvas.paste(img, (x, y))
+    canvas.save(result)
+
+    return result
+
+
+async def gif_to_webm(file_id: str) -> str:
+    tg_file = await bot.get_file(file_id)
+    source = f"source_{file_id[:8]}.mp4"
+    result = f"sticker_{file_id[:8]}.webm"
+
+    await bot.download_file(tg_file.file_path, destination=source)
+
+    cmd = [
+        "ffmpeg", "-y", "-i", source,
+        "-vf",
+        "scale=512:512:force_original_aspect_ratio=decrease,"
+        "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0",
+        "-t", "3",
+        "-c:v", "libvpx-vp9",
+        "-b:v", "0",
+        "-crf", "30",
+        "-an",
+        result
     ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await update.message.reply_text(
-        f"⚔️ ДУЭЛЬ! ⚔️\n\n"
-        f"@{challenger} вызывает @{opponent}\n"
-        f"@{opponent}, нажми кнопку чтобы принять или отказаться",
-        reply_markup=reply_markup
-    )
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-# ---------- DRINK ----------
-async def drink_logic(chat_id, duel_index, user, query):
-    duel = duels[chat_id][duel_index]
-    if user != duel["turn"]:
-        await query.answer("⏳ Сейчас не твой ход", show_alert=True)
-        return
+    if proc.returncode != 0 or not os.path.exists(result):
+        err = proc.stderr.decode(errors="ignore")[-300:]
+        raise RuntimeError(f"ffmpeg ошибка:\n{err}")
 
-    if random.random() < 0.35:
-        winner = duel["p1"] if user == duel["p2"] else duel["p2"]
-        ensure_player(winner)
-        ensure_player(user)
-        rating[winner]["wins"] += 1
-        rating[user]["losses"] += 1
-        await save_rating_safe()
+    return result
 
-        await query.edit_message_text(
-            f"💥 @{user} проиграл дуэль!\n"
-            f"🏆 Победитель: @{winner}\n\n"
-            f"📊 Итог:\n"
-            f"@{duel['p1']}: {duel['beer'][duel['p1']]} л\n"
-            f"@{duel['p2']}: {duel['beer'][duel['p2']]} л"
+
+@dp.message(F.photo | F.sticker | F.animation | F.document)
+async def create_new_pack(message: Message):
+    uid = message.from_user.id
+
+    if uid not in user_mode:
+        await message.answer(
+            "⚠️ Сначала выберите тип пака через /createpack"
         )
-        duels[chat_id].pop(duel_index)
         return
 
-    liters = random.randint(1,5)
-    duel["beer"][user] += liters
-    ensure_player(user)
-    rating[user]["beer"] += liters
-    await save_rating_safe()
-
-    duel["turn"] = duel["p1"] if user == duel["p2"] else duel["p2"]
-
-    keyboard = [[InlineKeyboardButton("🍺 Выпить", callback_data=f"drink:{chat_id}:{duel_index}")],
-                [InlineKeyboardButton("❌ Отказаться", callback_data=f"decline:{chat_id}:{duel_index}")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    await query.edit_message_text(
-        f"🍺 @{user} выпил {liters} л\n"
-        f"➡️ Всего за дуэль: {duel['beer'][user]} л\n\n"
-        f"📊 Счёт:\n"
-        f"@{duel['p1']}: {duel['beer'][duel['p1']]} л\n"
-        f"@{duel['p2']}: {duel['beer'][duel['p2']]} л\n\n"
-        f"➡️ Ход @{duel['turn']}",
-        reply_markup=reply_markup
+    mode = user_mode[uid]
+    pack_name = random_pack_name()
+    pack_title = (
+        "Sticker @elhakkastickerbot"
+        if mode == "sticker_pack"
+        else "Emoji @elhakkastickerbot"
     )
 
-# ---------- CALLBACK ----------
-async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    data = query.data
-    parts = data.split(":")
-    action = parts[0]
-    chat_id = int(parts[1])
-    duel_index = int(parts[2])
+    is_gif = bool(message.animation) or (
+        message.document and
+        message.document.mime_type in ("image/gif", "video/mp4")
+    )
 
-    if action == "accept":
-        duel = duels[chat_id][duel_index]
-        user = query.from_user.username
-        if user == duel["p2"]:
-            keyboard = [[InlineKeyboardButton("🍺 Выпить", callback_data=f"drink:{chat_id}:{duel_index}")],
-                        [InlineKeyboardButton("❌ Отказаться", callback_data=f"decline:{chat_id}:{duel_index}")]]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            await query.edit_message_text(f"🍻 @{user} принял дуэль! Первым ходит @{duel['turn']}",
-                                          reply_markup=reply_markup)
+    source_files = []
 
-    elif action == "decline":
-        duel = duels[chat_id][duel_index]
-        user = query.from_user.username
-        if user == duel["p2"] or user == duel["p1"]:
-            await query.edit_message_text(f"❌ @{user} отказался от дуэли. Дуэль отменена.")
-            duels[chat_id].pop(duel_index)
+    await message.answer("⏳ Создаю пак, подождите...")
 
-    elif action == "drink":
-        user = query.from_user.username
-        await drink_logic(chat_id, duel_index, user, query)
-
-# ---------- РЕЙТИНГ ----------
-async def rating_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        if not rating:
-            await update.message.reply_text("❌ Рейтинг пуст")
-            return
-
-        top = sorted(rating.items(), key=lambda x: x[1]["wins"], reverse=True)[:5]
-        text = "🏆 🌟 ТОП-5 ИГРОКОВ ПИВНОЙ ДУЭЛИ 🌟 🏆\n\n"
-
-        for i, (user, data) in enumerate(top, 1):
-            username = user if user else f"User{i}"
-            wins = data.get("wins",0)
-            losses = data.get("losses",0)
-            beer = data.get("beer",0)
-            text += (
-                f"{i}. 🍺 {username}\n"
-                f"   🏆 Побед: {wins}  💀 Поражений: {losses}  🍻 Выпито: {beer} л\n\n"
+        if message.sticker:
+            fmt = (
+                "animated" if message.sticker.is_animated else
+                "video" if message.sticker.is_video else
+                "static"
+            )
+            sticker = InputSticker(
+                sticker=message.sticker.file_id,
+                emoji_list=["😀"],
+                format=fmt
             )
 
-        await update.message.reply_text(text)
+        elif is_gif:
+            file_id = (
+                message.animation.file_id
+                if message.animation
+                else message.document.file_id
+            )
+            webm_file = await gif_to_webm(file_id)
+            source_files = [f"source_{file_id[:8]}.mp4", webm_file]
+
+            sticker = InputSticker(
+                sticker=FSInputFile(webm_file),
+                emoji_list=["😀"],
+                format="video"
+            )
+
+        else:
+            fid = message.photo[-1].file_id
+            png_file = await photo_to_sticker(fid)
+            source_files = [f"source_{fid[:8]}.jpg", png_file]
+
+            sticker = InputSticker(
+                sticker=FSInputFile(png_file),
+                emoji_list=["😀"],
+                format="static"
+            )
+
+        await bot.create_new_sticker_set(
+            user_id=uid,
+            name=pack_name,
+            title=pack_title,
+            stickers=[sticker]
+        )
+
+        await message.answer(
+            f"✅ <b>Пак успешно создан!</b>\n\n"
+            f"🔗 <a href='https://t.me/addstickers/{pack_name}'>Открыть пак</a>\n\n"
+            f"📌 Ссылка: https://t.me/addstickers/{pack_name}",
+            parse_mode="HTML"
+        )
+
     except Exception as e:
-        await update.message.reply_text(f"❌ Ошибка при выводе рейтинга: {e}")
+        await message.answer(f"❌ Ошибка:\n<code>{e}</code>", parse_mode="HTML")
 
-# ---------- СЕКРЕТНАЯ КОМАНДА ----------
-async def add_rating(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    args = context.args
-    if len(args) != 2:
-        await update.message.reply_text("❌ Использование: /add_rating @username количество(1-5000)")
-        return
+    finally:
+        for file in source_files:
+            if os.path.exists(file):
+                os.remove(file)
+        user_mode.pop(uid, None)
 
-    username = args[0].replace("@", "")
-    try:
-        count = int(args[1])
-    except:
-        await update.message.reply_text("❌ Количество должно быть числом от 1 до 5000")
-        return
 
-    if count < 1 or count > 5000:
-        await update.message.reply_text("❌ Количество должно быть от 1 до 5000")
-        return
+async def main():
+    print("Бот запущен!")
+    await dp.start_polling(bot)
 
-    ensure_player(username)
-    rating[username]["wins"] += count
-    await save_rating_safe()
-
-    msg = await update.message.reply_text(f"✅ {username} получил {count} побед(ы)!")
-    try:
-        await msg.delete()
-        await update.message.delete()
-    except:
-        pass
-
-# ---------- ОЧИСТКА РЕЙТИНГА ----------
-async def clear_rating(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("❌ Укажи @username для очистки рейтинга")
-        return
-
-    username = context.args[0].replace("@", "")
-    if username not in rating:
-        await update.message.reply_text(f"❌ Игрок @{username} не найден в рейтинге")
-        return
-
-    rating[username] = {"wins":0,"losses":0,"beer":0, "last_pivo": None, "last_bonus": None}
-    await save_rating_safe()
-    await update.message.reply_text(f"✅ Рейтинг @{username} очищен!")
-
-# ---------- УДАЛЕНИЕ ИЗ РЕЙТИНГА ----------
-async def remove_rating(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not context.args:
-        await update.message.reply_text("❌ Укажи @username для удаления из рейтинга")
-        return
-
-    username = context.args[0].replace("@", "")
-    if username not in rating:
-        await update.message.reply_text(f"❌ Игрок @{username} не найден в рейтинге")
-        return
-
-    del rating[username]
-    await save_rating_safe()
-    await update.message.reply_text(f"🗑️ Игрок @{username} удалён из рейтинга!")
-
-# ---------- КОМАНДА /PIVO ----------
-async def pivo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    username = update.effective_user.username
-    ensure_player(username)
-    now = datetime.utcnow()
-
-    last = rating[username].get("last_pivo")
-    if last:
-        last_time = datetime.fromisoformat(last)
-        if now - last_time < timedelta(minutes=30):
-            remaining = timedelta(minutes=30) - (now - last_time)
-            minutes = remaining.seconds // 60
-            await update.message.reply_text(f"⏳ @{username}, можно пить через {minutes} минут")
-            return
-
-    liters = random.randint(1,50)
-    rating[username]["beer"] += liters
-    rating[username]["last_pivo"] = now.isoformat()
-
-    bonus_text = ""
-    last_bonus = rating[username].get("last_bonus")
-    if not last_bonus or now - datetime.fromisoformat(last_bonus) >= timedelta(hours=1):
-        if random.random() < 0.2:  # 20% шанс бонуса
-            bonus = random.randint(1,20)
-            rating[username]["beer"] += bonus
-            rating[username]["last_bonus"] = now.isoformat()
-            bonus_text = f"\n🎁 Бонус: +{bonus} л пива!"
-
-    await save_rating_safe()
-    await update.message.reply_text(f"🍺 @{username} выпил {liters} л пива!{bonus_text}")
-
-# ---------- НОВАЯ КОМАНДА /STATUS ----------
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    username = update.effective_user.username
-    ensure_player(username)
-    data = rating[username]
-
-    text = (
-        f"📊 Статистика игрока @{username} 📊\n\n"
-        f"🏆 Победы: {data.get('wins',0)}\n"
-        f"💀 Поражения: {data.get('losses',0)}\n"
-        f"🍻 Всего выпито пива: {data.get('beer',0)} л\n"
-    )
-
-    last_pivo = data.get("last_pivo")
-    if last_pivo:
-        last_time = datetime.fromisoformat(last_pivo)
-        remaining = timedelta(minutes=30) - (datetime.utcnow() - last_time)
-        if remaining.total_seconds() > 0:
-            minutes = remaining.seconds // 60
-            text += f"⏳ Можно выпить снова через: {minutes} мин\n"
-
-    last_bonus = data.get("last_bonus")
-    if last_bonus:
-        last_time = datetime.fromisoformat(last_bonus)
-        remaining = timedelta(hours=1) - (datetime.utcnow() - last_time)
-        if remaining.total_seconds() > 0:
-            minutes = remaining.seconds // 60
-            text += f"🎁 Бонусный шанс через: {minutes} мин\n"
-
-    await update.message.reply_text(text)
-
-# ---------- ЗАПУСК ----------
-def main():
-    app = Application.builder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("duel", duel))
-    app.add_handler(CommandHandler("rating", rating_cmd))
-    app.add_handler(CommandHandler("add_rating", add_rating))  # секретная команда
-    app.add_handler(CommandHandler("clear_rating", clear_rating))
-    app.add_handler(CommandHandler("remove_rating", remove_rating))  # удаление участника
-    app.add_handler(CommandHandler("pivo", pivo))  # новая команда
-    app.add_handler(CommandHandler("status", status))  # новая команда статистики
-    app.add_handler(CallbackQueryHandler(button))
-    print("🍺 Пивная Дуэль запущена")
-    app.run_polling()
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
